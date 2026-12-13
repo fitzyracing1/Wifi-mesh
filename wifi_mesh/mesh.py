@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import heapq
 import time
+from dataclasses import dataclass
+from enum import Enum
 from typing import Callable
 
 
@@ -32,8 +34,28 @@ class MeshPacket:
     path: tuple[str, ...] = ()
 
 
+class Action(Enum):
+    DELIVER = "deliver"
+    FORWARD = "forward"
+    DROP = "drop"
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """What a node decided to do with a packet."""
+
+    action: Action
+    packet: MeshPacket | None = None
+    next_hop: str | None = None
+    reason: str = ""
+
+
+def _pair(left: str, right: str) -> frozenset[str]:
+    return frozenset((left, right))
+
+
 class MeshNode:
-    """Maintains expiring neighbors and computes loop-free routes from advertisements."""
+    """Maintains expiring links and computes loop-free routes from advertisements."""
 
     def __init__(
         self,
@@ -54,6 +76,23 @@ class MeshNode:
         self.neighbors: dict[str, Neighbor] = {}
         self.topology: dict[str, dict[str, float]] = {}
         self.seen: dict[str, float] = {}
+        # Expiry for links learned from remote advertisements (None = static, never expires).
+        self._learned_expiry: dict[frozenset[str], float | None] = {}
+
+    # ------------------------------------------------------------------ topology
+
+    def _set_link(self, left: str, right: str, metric: float) -> None:
+        self.topology.setdefault(left, {})[right] = metric
+        self.topology.setdefault(right, {})[left] = metric
+
+    def _remove_link(self, left: str, right: str) -> None:
+        for a, b in ((left, right), (right, left)):
+            peers = self.topology.get(a)
+            if peers is None:
+                continue
+            peers.pop(b, None)
+            if not peers:
+                del self.topology[a]
 
     def advertise_neighbor(
         self, node_id: str, *, lease_seconds: float = 30.0, metric: float = 1.0
@@ -63,57 +102,97 @@ class MeshNode:
         if lease_seconds <= 0 or metric <= 0:
             raise ValueError("lease_seconds and metric must be positive")
         self.neighbors[node_id] = Neighbor(node_id, self.clock() + lease_seconds, metric)
-        self.topology.setdefault(self.node_id, {})[node_id] = metric
-        self.topology.setdefault(node_id, {})[self.node_id] = metric
+        # The direct-neighbor lease now owns this link's lifetime.
+        self._learned_expiry.pop(_pair(self.node_id, node_id), None)
+        self._set_link(self.node_id, node_id, metric)
 
-    def learn_link(self, left: str, right: str, *, metric: float = 1.0) -> None:
-        """Import a link learned from a trusted topology advertisement."""
+    def learn_link(
+        self,
+        left: str,
+        right: str,
+        *,
+        metric: float = 1.0,
+        lease_seconds: float | None = 60.0,
+    ) -> None:
+        """Import a link learned from a trusted topology advertisement.
+
+        Learned links expire after ``lease_seconds`` unless refreshed. Pass ``None`` for a
+        static link that never expires.
+        """
         if not left or not right or left == right or metric <= 0:
             raise ValueError("link endpoints must differ and metric must be positive")
-        self.topology.setdefault(left, {})[right] = metric
-        self.topology.setdefault(right, {})[left] = metric
+        if lease_seconds is not None and lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive or None")
+        key = _pair(left, right)
+        if self.node_id in key and (key - {self.node_id}) <= self.neighbors.keys():
+            # A live direct-neighbor lease already governs this link's lifetime.
+            self._set_link(left, right, metric)
+            return
+        self._set_link(left, right, metric)
+        self._learned_expiry[key] = None if lease_seconds is None else self.clock() + lease_seconds
 
     def expire(self) -> None:
         now = self.clock()
-        expired = [key for key, value in self.neighbors.items() if value.expires_at <= now]
-        for key in expired:
+        for key in [k for k, v in self.neighbors.items() if v.expires_at <= now]:
             del self.neighbors[key]
-            self.topology.get(self.node_id, {}).pop(key, None)
-            self.topology.get(key, {}).pop(self.node_id, None)
+            self._remove_link(self.node_id, key)
+        for pair, expiry in list(self._learned_expiry.items()):
+            if expiry is not None and expiry <= now:
+                del self._learned_expiry[pair]
+                left, right = tuple(pair)
+                self._remove_link(left, right)
         self.seen = {key: expiry for key, expiry in self.seen.items() if expiry > now}
 
+    # ------------------------------------------------------------------- routing
+
     def route_to(self, destination: str) -> Route | None:
-        """Return the minimum-cost route using Dijkstra, bounded by max_hops."""
+        """Return the minimum-cost loop-free route using at most ``max_hops`` hops.
+
+        Search state is (node, hop count), so a slightly costlier path that fits inside the
+        hop limit is never discarded in favour of a cheaper path that does not.
+        """
+        self.expire()
         if destination == self.node_id:
             return Route(destination, self.node_id, (self.node_id,), 0.0)
-        distances: dict[str, float] = {self.node_id: 0.0}
-        paths: dict[str, tuple[str, ...]] = {self.node_id: (self.node_id,)}
-        pending = {self.node_id}
-        while pending:
-            current = min(pending, key=lambda node: distances[node])
-            pending.remove(current)
-            if current == destination:
-                path = paths[current]
-                if len(path) - 1 > self.max_hops:
-                    return None
-                return Route(destination, path[1], path, distances[current])
-            for neighbor, weight in self.topology.get(current, {}).items():
-                if neighbor in paths[current]:
+        best: dict[tuple[str, int], float] = {(self.node_id, 0): 0.0}
+        heap: list[tuple[float, int, tuple[str, ...]]] = [(0.0, 0, (self.node_id,))]
+        while heap:
+            cost, hops, path = heapq.heappop(heap)
+            node = path[-1]
+            if cost > best.get((node, hops), float("inf")):
+                continue
+            if node == destination:
+                return Route(destination, path[1], path, cost)
+            if hops >= self.max_hops:
+                continue
+            for peer, weight in sorted(self.topology.get(node, {}).items()):
+                if peer in path:
                     continue
-                candidate_path = paths[current] + (neighbor,)
-                if len(candidate_path) - 1 > self.max_hops:
-                    continue
-                candidate = distances[current] + weight
-                if candidate < distances.get(neighbor, float("inf")):
-                    distances[neighbor] = candidate
-                    paths[neighbor] = candidate_path
-                    pending.add(neighbor)
+                candidate = cost + weight
+                if candidate < best.get((peer, hops + 1), float("inf")):
+                    best[(peer, hops + 1)] = candidate
+                    heapq.heappush(heap, (candidate, hops + 1, path + (peer,)))
         return None
+
+    # ---------------------------------------------------------------- forwarding
 
     def originate(self, destination: str, payload: bytes, message_id: str) -> MeshPacket:
         if not message_id:
             raise ValueError("message_id must not be empty")
-        return MeshPacket(message_id, self.node_id, destination, payload, self.max_hops, (self.node_id,))
+        return MeshPacket(
+            message_id, self.node_id, destination, payload, self.max_hops, (self.node_id,)
+        )
+
+    def send(self, destination: str, payload: bytes, message_id: str) -> Outcome:
+        """Originate a packet and pick its first hop."""
+        packet = self.originate(destination, payload, message_id)
+        if destination == self.node_id:
+            return Outcome(Action.DELIVER, packet, reason="local")
+        route = self.route_to(destination)
+        if route is None:
+            return Outcome(Action.DROP, packet, reason="no route")
+        self.seen[message_id] = self.clock() + self.duplicate_ttl
+        return Outcome(Action.FORWARD, packet, route.next_hop)
 
     def forward(self, packet: MeshPacket) -> MeshPacket | None:
         """Accept a packet for forwarding, suppress duplicates, and decrement TTL."""
@@ -131,3 +210,37 @@ class MeshNode:
             packet.ttl - 1,
             packet.path + (self.node_id,),
         )
+
+    def receive(self, packet: MeshPacket) -> Outcome:
+        """Handle a packet arriving from a neighbor: deliver, forward, or drop.
+
+        Delivery is checked before TTL, so a packet that spends its last hop reaching this
+        node is still delivered; only *relaying* needs spare TTL.
+        """
+        self.expire()
+        if packet.message_id in self.seen:
+            return Outcome(Action.DROP, reason="duplicate")
+        if self.node_id in packet.path:
+            return Outcome(Action.DROP, reason="loop")
+        if packet.destination == self.node_id:
+            self.seen[packet.message_id] = self.clock() + self.duplicate_ttl
+            arrived = MeshPacket(
+                packet.message_id,
+                packet.source,
+                packet.destination,
+                packet.payload,
+                packet.ttl,
+                packet.path + (self.node_id,),
+            )
+            return Outcome(Action.DELIVER, arrived)
+        if packet.ttl <= 1 or len(packet.path) >= self.max_hops + 1:
+            return Outcome(Action.DROP, reason="ttl exhausted")
+        route = self.route_to(packet.destination)
+        if route is None:
+            return Outcome(Action.DROP, reason="no route")
+        if route.next_hop in packet.path:
+            return Outcome(Action.DROP, reason="loop")
+        relayed = self.forward(packet)
+        if relayed is None:  # defensive: forward() applies the same checks
+            return Outcome(Action.DROP, reason="rejected")
+        return Outcome(Action.FORWARD, relayed, route.next_hop)

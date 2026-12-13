@@ -1,17 +1,18 @@
-# wifi-system-evolved
+# wifi-mesh
 
-A mesh-networking evolution of [wifi-system](https://github.com/fitzyracing1/wifi-system). This repository is separate: the original project is left unchanged.
+A mesh-networking evolution of [wifi-system](https://github.com/fitzyracing1/wifi-system), derived from `wifi-system-evolved` (a88b0f4). This repository is separate: the original projects are left unchanged.
 
 ## Scope
 
 This first implementation adds a **simulation-first, transport-independent mesh layer**. It does not yet claim interoperability with real Wi-Fi adapters or production-ready cryptography.
 
 ### Included
-- Neighbor advertisements with expiry.
-- Route discovery using bounded, loop-free path selection.
-- Hop-by-hop forwarding with TTL enforcement.
-- Duplicate-message suppression.
-- Deterministic tests for discovery, routing, forwarding, loops, expiry, and delivery.
+- Neighbor advertisements and learned topology links, both with expiring leases.
+- Minimum-cost, loop-free routing that is exact under the hop limit (searches over node and hop count).
+- `receive()` decides deliver / forward / drop (duplicate, loop, TTL, no route); `send()` picks the first hop.
+- Hop-by-hop forwarding with TTL enforcement and duplicate suppression.
+- `Network`: an in-memory simulator that wires nodes together, floods topology, and delivers packets end to end, including link failure and rerouting.
+- Deterministic tests for discovery, routing, hop limits, expiry, forwarding, loops, delivery, and failover.
 
 ### Planned next
 - Signed neighbor advertisements integrated with the original Ed25519 identity model.

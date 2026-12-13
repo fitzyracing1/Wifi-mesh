@@ -3,8 +3,8 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "wifi-system-evolved"
-version = "0.1.0"
+name = "wifi-mesh"
+version = "0.2.0"
 description = "Simulation-first mesh networking evolution for wifi-system"
 requires-python = ">=3.10"
 dependencies = []
